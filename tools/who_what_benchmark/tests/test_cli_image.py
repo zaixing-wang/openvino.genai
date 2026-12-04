@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import itertools
+import json
 import os
 import sys
 import pytest
 import logging
 import tempfile
 import re
+from PIL import Image
 
 from conftest import convert_model, run_wwb
 
@@ -46,8 +48,6 @@ def get_similarity(output: str) -> float:
 def test_image_model_types(model_id, model_type, backend, tmp_path):
     if 'tiny-stable-diffusion-torch' in model_id and sys.platform == 'darwin':
         pytest.xfail("Ticket 173169")
-    if (model_type == "image-to-image" or model_type == "image-inpainting") and sys.platform == "win32":
-        pytest.xfail("Ticket 178790")
 
     wwb_args = [
         "--base-model",
@@ -90,8 +90,6 @@ def test_image_model_genai(model_id, model_type, tmp_path):
         pytest.skip(reason="FLUX-Fill is supported as inpainting only")
     if model_id == "optimum-intel-internal-testing/tiny-random-flux" and model_type == "image-to-image":
         pytest.xfail("Randomly wwb died with <Signals.SIGABRT: 6>. Ticket 170878")
-    if (model_type == "image-to-image" or model_type == "image-inpainting") and sys.platform == "win32":
-        pytest.xfail("Ticket 178790")
 
     mac_arm64_skip = any(substring in model_id for substring in ('stable-diffusion-xl',
                                                                  'tiny-random-stable-diffusion',
@@ -252,9 +250,6 @@ def test_image_model_genai_with_taylorseer(tmp_path):
     ],
 )
 def test_image_custom_dataset(model_id, model_type, backend, tmp_path):
-    if sys.platform == "win32":
-        pytest.xfail("Ticket 178790")
-
     GT_FILE = tmp_path / "test_sd.csv"
     wwb_args = [
         "--base-model",
@@ -282,3 +277,55 @@ def test_image_custom_dataset(model_id, model_type, backend, tmp_path):
     run_wwb(wwb_args)
 
     assert os.path.exists(GT_FILE)
+
+
+def test_multi_image_to_image_genai_with_local_manifest(tmp_path):
+    first_image = tmp_path / "first.png"
+    second_image = tmp_path / "second.png"
+    Image.new("RGB", (64, 64), "red").save(first_image)
+    Image.new("RGB", (64, 64), "blue").save(second_image)
+
+    manifest = tmp_path / "multi_image.json"
+    manifest.write_text(
+        json.dumps(
+            [
+                {
+                    "prompts": "Place the object from Picture 1 into the scene from Picture 2.",
+                    "images": [first_image.name, second_image.name],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    model_id = "optimum-intel-internal-testing/tiny-random-qwen-image-2.1"
+    model_path = convert_model(model_id)
+    gt_file = tmp_path / "gt.csv"
+
+    run_wwb(
+        [
+            "--base-model",
+            model_path,
+            "--gt-data",
+            gt_file,
+            "--model-type",
+            "multi-image-to-image",
+            "--dataset",
+            manifest,
+            "--image-dir",
+            tmp_path,
+            "--num-samples",
+            "1",
+            "--image-size",
+            "256",
+            "--num-inference-steps",
+            "2",
+            "--device",
+            "CPU",
+            "--genai",
+        ]
+    )
+
+    assert gt_file.exists()
+    with Image.open(tmp_path / "reference" / "0.png") as image:
+        assert image.size == (256, 256)

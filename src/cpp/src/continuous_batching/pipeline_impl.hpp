@@ -7,17 +7,24 @@
 
 #include "openvino/genai/lora_adapter.hpp"
 #include "continuous_batching/cache/cache_eviction.hpp"
+#include "continuous_batching/cache/hidden_state_cache.hpp"
 #include "visual_language/inputs_embedder.hpp"
 
 namespace ov::genai {
+
+/// Set by ContinuousBatchingPipeline on the properties of a model it read from a model directory itself. A model a
+/// caller handed in may differ from the files next to it, so only a model read here is identified by those files.
+inline constexpr const char* MODEL_READ_FROM_DIRECTORY_PROPERTY = "GENAI_MODEL_READ_FROM_DIRECTORY";
 
 void prepare_model_for_paged_attention(const std::shared_ptr<ov::Model>& model,
                                        const SchedulerConfig& scheduler_config);
 
 class ContinuousBatchingPipeline::ContinuousBatchingImpl : public ContinuousBatchingPipeline::IContinuousBatchingPipeline {
 protected:
-    std::shared_ptr<Scheduler> m_scheduler;
+    std::shared_ptr<ContinuousBatchingScheduler> m_scheduler;
     std::shared_ptr<ModelRunner> m_model_runner;
+    // Only for models exporting intermediate hidden states, with prefix caching on.
+    std::unique_ptr<HiddenStateCache> m_hidden_state_cache;
     std::optional<AdapterController> m_adapter_controller;
     std::shared_ptr<Sampler> m_sampler;
 
@@ -27,6 +34,10 @@ protected:
     std::vector<SequenceGroup::Ptr> m_awaiting_requests;
     // Mutex protecting access to m_awaiting_requests, so add_request and step methods can be called from different threads
     std::mutex m_awaiting_requests_mutex;
+    // Held for a whole step, so a prefix warm-up on another thread cannot allocate or rebind the cache while it runs.
+    // Recursive because a step may restore a prefix itself.
+    std::recursive_mutex m_execution_mutex;
+    std::exception_ptr m_failure;
 
     std::map<size_t, CacheEvictionAlgorithm> m_seq_group_id_to_cache_eviction_algo_map;
 
@@ -35,6 +46,8 @@ protected:
 
     // for perf metrics
     size_t m_batch_size = 0; // stored number of processed tokens on last step
+    // the validation windows that the last step validated, by request id
+    std::unordered_map<uint64_t, SamplerOutput::ValidatedWindow> m_validated_windows;
 
     // flag to enable validation mode for sampler
     bool m_is_validation_mode_enabled = false;
@@ -77,9 +90,10 @@ protected:
     void _free_non_running_requests();
 
     /**
-     * Notify dropped requests by pushing empty output
+     * Sets load_time and commits perf metrics onto the request's GenerationStream.
+     * Must run before any terminal/echo notification so readers never observe stale metrics.
      */
-    void _notify_requests_dropped_by_handle();
+    void _commit_perf_metrics(const SequenceGroup::Ptr& request);
 
     /**
      * Handles 'echo' generation parameter
@@ -87,31 +101,49 @@ protected:
     void _fill_prompt_log_probs(std::vector<SequenceGroup::Ptr>& sequence_groups, ov::Tensor& logits);
 
     /**
-     * Performs KV cache eviction is enabled / requireed
+     * Performs KV cache eviction is enabled / required
      */
-    void _maybe_evict_cache_blocks(const SchedulerConfig& sched_config, const Scheduler::Output& scheduler_output);
+    void _maybe_evict_cache_blocks(const SchedulerConfig& sched_config, const ContinuousBatchingScheduler::Output& scheduler_output);
 
 
     void _register_step_cache_usage(float step_cache_usage);
     void _reset_cache_usage_statistics();
     float _get_current_running_average_cache_usage() const;
-    void _compute_cache_rotation_data(const std::vector<SequenceGroup::Ptr>& sequence_groups, const Scheduler::Output& scheduler_output);
+    void _compute_cache_rotation_data(const std::vector<SequenceGroup::Ptr>& sequence_groups, const ContinuousBatchingScheduler::Output& scheduler_output);
     void _prepare_rotation_data_storage(const SchedulerConfig& normalized_config, size_t embedding_size);
-    void _set_adaptive_rkv_diversity_blocks(const SchedulerConfig& sched_config, const Scheduler::Output& scheduler_output);
+    void _set_adaptive_rkv_diversity_blocks(const SchedulerConfig& sched_config, const ContinuousBatchingScheduler::Output& scheduler_output);
 
     void _validate_linear_verifier_constraints() const;
 
     /// Reserves LA live + scratch rows for speculative verification.
     void _reserve_linear_attention_scratch();
 
+    /// Publishes canonical completed COW rows after successful non-speculative inference.
+    void _publish_completed_cache_blocks(const ContinuousBatchingScheduler::Output& scheduler_output);
+
+    /// Caches the intermediate hidden states of the full blocks each scheduled sequence completed.
+    void _cache_completed_hidden_state_blocks(const ContinuousBatchingScheduler::Output& scheduler_output);
+
+    /// Restores KV only up to the prefix m_hidden_state_cache covers, and replays its hidden states.
+    void _restore_prefix_with_hidden_states(const SequenceGroup::Ptr& group);
+
+    virtual bool _can_publish_kv_only_completed_blocks() const {
+        return true;
+    }
+
     /// Commits speculative LA checkpoint transactions after sampling.
-    virtual void _commit_linear_attention_checkpoint_transactions(const Scheduler::Output& scheduler_output);
+    virtual void _commit_linear_attention_checkpoint_transactions(ContinuousBatchingScheduler::Output& scheduler_output,
+                                                                  const SamplerOutput& sampler_output);
 
     /// Mirrors the scheduler's cumulative speculative LA counters into the pipeline metrics.
     void _publish_linear_attention_pool_metric();
 
     /// Returns borrowed LA rows of every scheduled sequence to the pool (used on the failure path).
-    void _release_linear_attention_borrowed_rows(const Scheduler::Output& scheduler_output);
+    void _release_linear_attention_borrowed_rows(const ContinuousBatchingScheduler::Output& scheduler_output);
+
+    void _fail_pipeline(std::exception_ptr error) noexcept;
+    void _throw_if_failed() const;
+    void _step();
 
     virtual void drop_requests();
 
@@ -138,7 +170,6 @@ public:
     GenerationHandle add_request(uint64_t request_id,
                                  const ov::Tensor& input_ids,
                                  const ov::genai::GenerationConfig& sampling_params,
-                                 std::optional<ov::Tensor> token_type_ids = std::nullopt,
                                  std::optional<ov::Tensor> prompt_ids = std::nullopt,
                                  std::optional<std::unordered_map<std::string, ov::Tensor>> lm_extra_inputs = std::nullopt) override;
 
@@ -148,7 +179,25 @@ public:
 
     bool has_non_finished_requests() override;
 
+    // Removes a request that add_request() queued and no step has pulled yet.
+    void discard_awaiting_request(uint64_t request_id);
+
     virtual void generate_candidates_for_prompt_lookup();
+
+    virtual bool supports_embedding_prefix_verification() const {
+        return false;
+    }
+
+    virtual void initialize_prefix_cache(const SequenceGroup::Ptr& group) {
+        if (!m_scheduler->get_config().enable_prefix_caching) {
+            return;
+        }
+        if (m_hidden_state_cache && group->get_sampling_parameters().return_omni_outputs) {
+            _restore_prefix_with_hidden_states(group);
+        } else {
+            m_scheduler->restore_cached_blocks(group);
+        }
+    }
 
     virtual bool sync_embeddings_after_candidates() const {
         return !m_is_validation_mode_enabled;
@@ -165,10 +214,18 @@ public:
     generate(const std::vector<ov::Tensor>& input_ids,
              const std::vector<GenerationConfig>& sampling_params,
              const StreamerVariant& streamer,
-             const std::optional<std::vector<ov::Tensor>>& token_type_ids = std::nullopt,
              const std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>>& position_ids_list = std::nullopt,
              const std::optional<std::vector<ov::Tensor>>& prompt_ids = std::nullopt,
              const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list = std::nullopt) override;
+
+    std::vector<EncodedGenerationResult> generate_with_omni_streamer(
+        const std::vector<ov::Tensor>& input_ids,
+        const std::vector<GenerationConfig>& sampling_params,
+        const StreamerVariant& streamer,
+        std::shared_ptr<OmniStreamerBase> omni_streamer,
+        const std::optional<std::vector<std::pair<ov::Tensor, std::optional<int64_t>>>>& position_ids_list = std::nullopt,
+        const std::optional<std::vector<ov::Tensor>>& prompt_ids = std::nullopt,
+        const std::optional<std::vector<std::unordered_map<std::string, ov::Tensor>>>& lm_extra_inputs_list = std::nullopt) override;
 
     /**
      * Updates LoRA adapters for current generation call
